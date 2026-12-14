@@ -1,6 +1,12 @@
 """
 An example for running incremental SfM on images with the pycolmap interface.
 """
+
+# Applies to every dataset choice. True excludes even-numbered image filenames;
+# False uses all images. Source images are never deleted.
+DISCARD_HALF_IMAGES = False
+
+import re
 import shutil
 import urllib.request
 import zipfile
@@ -9,6 +15,39 @@ import enlighten
 import pycolmap 
 from pycolmap import logging
 from visualizer import visualize_reconstruction  # Import the visualization function
+
+
+def select_reconstruction_images(image_path):
+    if not DISCARD_HALF_IMAGES:
+        # PyCOLMAP treats an empty image list as "use all images".
+        return []
+
+    extensions = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".ppm", ".pgm"}
+    images = sorted(
+        path.relative_to(image_path)
+        for path in image_path.rglob("*")
+        if path.is_file() and path.suffix.lower() in extensions
+        and not any(
+            part.startswith(".") or part == "__MACOSX"
+            for part in path.relative_to(image_path).parts
+        )
+    )
+    selected = []
+    for path in images:
+        numbers = re.findall(r"\d+", path.stem)
+        if not numbers:
+            raise ValueError(f"Cannot determine image number from filename: {path}")
+        if int(numbers[-1]) % 2 == 1:
+            selected.append(path.as_posix())
+
+    # An empty list would accidentally make PyCOLMAP process every image.
+    if len(selected) < 2:
+        raise ValueError("Discarding even-numbered images leaves fewer than 2 images.")
+    logging.info(
+        f"Discard-half enabled: keeping {len(selected)} / {len(images)} images "
+        "with odd filename numbers."
+    )
+    return selected
 
 
 def incremental_mapping_with_pbar(database_path, image_path, sfm_path):
@@ -32,7 +71,7 @@ def choose_dataset():
     print("Choose a dataset:")
     print("1. Fountain (will download if not found)")
     print("2. South Building")
-    print("3. Custom path")
+    print("3. Captured small object (labs/captured_dataset/images/images)")
     
     choice = input("Enter choice (1-3): ")
     
@@ -41,9 +80,12 @@ def choose_dataset():
     elif choice == '2':
         return "south-building", "south-building/images", "https://github.com/colmap/colmap/releases/download/3.11.1/south-building.zip"
     elif choice == '3':
-        custom_path = input("Enter path to image folder: ")
-        folder_name = Path(custom_path).name
-        return folder_name, custom_path, None
+        ### Set the path to the captured dataset images
+        custom_path = (
+            Path(__file__).resolve().parent.parent
+            / "captured_dataset" / "bin" / "images"
+        )
+        return "captured_dataset", str(custom_path), None
     else:
         print("Invalid choice, defaulting to Fountain")
         return "fountain", "Fountain/images", "https://cvg-data.inf.ethz.ch/local-feature-evaluation-schoenberger2017/Strecha-Fountain.zip"
@@ -55,13 +97,15 @@ def run():
     
     # Create dataset-specific paths
     dataset_path = base_path / dataset_name
+    if DISCARD_HALF_IMAGES:
+        dataset_path = dataset_path / "half_images"
     image_path = base_path / image_dir
     database_path = dataset_path / "database.db"
     sfm_path = dataset_path / "sfm"
 
     # Create necessary directories
     base_path.mkdir(exist_ok=True)
-    dataset_path.mkdir(exist_ok=True)
+    dataset_path.mkdir(parents=True, exist_ok=True)
     
     # Set up logging for this dataset
     logging.set_log_destination(logging.INFO, dataset_path / "INFO.log")
@@ -73,6 +117,10 @@ def run():
         with zipfile.ZipFile(zip_path, "r") as fid:
             fid.extractall(base_path)
         logging.info(f"Data extracted to {base_path}.")
+
+    if not image_path.is_dir():
+        raise FileNotFoundError(f"Image folder does not exist: {image_path}")
+    image_list = select_reconstruction_images(image_path)
 
     if database_path.exists():
         database_path.unlink()
@@ -88,7 +136,12 @@ def run():
 
     sift_extraction_options.normalization = pycolmap.Normalization.L1_ROOT
 
-    pycolmap.extract_features(database_path, image_path, sift_options=sift_extraction_options)
+    pycolmap.extract_features(
+        database_path,
+        image_path,
+        image_list=image_list,
+        sift_options=sift_extraction_options,
+    )
 
     MatchingOptions = pycolmap.ExhaustiveMatchingOptions()
     MatchingOptions.block_size = 150
